@@ -1,0 +1,405 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cat CHIP-8 Emulator 0.1</title>
+<style>
+* { box-sizing:border-box; }
+body {
+  margin:0; background:#080d18; color:#dceaff;
+  font-family:Consolas,monospace; padding:20px;
+}
+main { max-width:850px; margin:auto; }
+h1 { color:#55aaff; }
+.panel {
+  background:#111c30; border:1px solid #25436a;
+  border-radius:10px; padding:16px; margin:12px 0;
+}
+canvas {
+  display:block; width:min(100%,768px); height:auto;
+  aspect-ratio:2/1; image-rendering:pixelated;
+  background:#050505; border:3px solid #347dc5;
+  margin:auto;
+}
+button,input,select {
+  background:#1d3453; color:white; border:1px solid #4388cc;
+  border-radius:5px; padding:9px; margin:4px;
+  font-family:inherit;
+}
+button { cursor:pointer; }
+button:hover { background:#285889; }
+.status { color:#70c5ff; }
+.keys {
+  display:grid; grid-template-columns:repeat(4,1fr);
+  gap:5px; max-width:350px; margin:auto;
+}
+.keys button { padding:15px; font-size:18px; }
+small { color:#9ab2ce; }
+</style>
+</head>
+<body>
+<main>
+<h1>🐱 Cat CHIP-8 Emulator</h1>
+<p class="status">Version 0.1 | © AC Kondo 1999–2027</p>
+
+<div class="panel">
+  <canvas id="screen" width="640" height="320"></canvas>
+  <p id="status" class="status">Waiting for ROM...</p>
+  <input type="file" id="rom" accept=".ch8,.c8,.rom,.bin">
+  <button onclick="reset()">Reset</button>
+  <button onclick="toggle()">Pause / Resume</button>
+</div>
+
+<div class="panel">
+  <b>Emulation settings</b><br><br>
+  CPU speed:
+  <select id="speed">
+    <option value="300">300 Hz</option>
+    <option value="500">500 Hz</option>
+    <option value="700" selected>700 Hz</option>
+    <option value="1000">1000 Hz</option>
+    <option value="1500">1500 Hz</option>
+    <option value="2000">2000 Hz</option>
+  </select>
+  <p>PC: <span id="pc">0200</span> |
+  I: <span id="ireg">0000</span> |
+  Delay: <span id="delay">0</span> |
+  Sound: <span id="sound">0</span></p>
+</div>
+
+<div class="panel">
+  <b>CHIP-8 Keypad</b>
+  <p><small>Keyboard mapping: 1234 / QWER / ASDF / ZXCV</small></p>
+  <div class="keys" id="keys"></div>
+</div>
+</main>
+
+<script>
+const canvas = document.getElementById("screen");
+const ctx = canvas.getContext("2d");
+const statusText = document.getElementById("status");
+
+const W=64,H=32;
+const FONT=[
+0xF0,0x90,0x90,0x90,0xF0,
+0x20,0x60,0x20,0x20,0x70,
+0xF0,0x10,0xF0,0x80,0xF0,
+0xF0,0x10,0xF0,0x10,0xF0,
+0x90,0x90,0xF0,0x10,0x10,
+0xF0,0x80,0xF0,0x10,0xF0,
+0xF0,0x80,0xF0,0x90,0xF0,
+0xF0,0x10,0x20,0x40,0x40,
+0xF0,0x90,0xF0,0x90,0xF0,
+0xF0,0x90,0xF0,0x10,0xF0,
+0xF0,0x90,0xF0,0x90,0x90,
+0xE0,0x90,0xE0,0x90,0xE0,
+0xF0,0x80,0x80,0x80,0xF0,
+0xE0,0x90,0x90,0x90,0xE0,
+0xF0,0x80,0xF0,0x80,0xF0,
+0xF0,0x80,0xF0,0x80,0x80
+];
+
+let memory, V, I, pc, stack, sp;
+let screen, keys, delayTimer, soundTimer;
+let running=false, loaded=false;
+let lastTime=0, cpuAccumulator=0, timerAccumulator=0;
+let halted=false;
+let audio=null, oscillator=null, gain=null;
+
+const keyMap={
+"1":1,"2":2,"3":3,"4":12,
+"q":4,"w":5,"e":6,"r":13,
+"a":7,"s":8,"d":9,"f":14,
+"z":10,"x":0,"c":11,"v":15
+};
+
+function init() {
+ memory=new Uint8Array(4096);
+ V=new Uint8Array(16);
+ screen=new Uint8Array(2048);
+ keys=new Uint8Array(16);
+ stack=new Uint16Array(16);
+ I=0; pc=0x200; sp=0;
+ delayTimer=0; soundTimer=0;
+ halted=false;
+ memory.set(FONT,0x50);
+ draw();
+ update();
+}
+
+function reset() {
+ if(!loaded) return;
+ const rom=memory.slice(0x200);
+ init();
+ memory.set(rom,0x200);
+ running=true;
+ lastTime=0;
+ statusText.textContent="ROM reset.";
+}
+
+function draw() {
+ ctx.fillStyle="#050505";
+ ctx.fillRect(0,0,640,320);
+ ctx.fillStyle="#62d6ff";
+ for(let y=0;y<32;y++)
+ for(let x=0;x<64;x++)
+  if(screen[y*64+x])
+   ctx.fillRect(x*10,y*10,10,10);
+}
+
+function fetch16() {
+ const op=(memory[pc]<<8)|memory[pc+1];
+ pc=(pc+2)&0xFFF;
+ return op;
+}
+
+function execute() {
+ if(halted) return;
+ const op=fetch16();
+ const x=(op>>8)&15;
+ const y=(op>>4)&15;
+ const n=op&15;
+ const kk=op&255;
+ const nnn=op&0xFFF;
+
+ switch(op&0xF000) {
+ case 0x0000:
+  if(op===0x00E0) {
+   screen.fill(0);
+  } else if(op===0x00EE) {
+   if(sp>0) pc=stack[--sp];
+  } else if((op&0xFFF0)===0x00C0) {
+   const rows=n;
+   for(let yy=31;yy>=0;yy--)
+    for(let xx=0;xx<64;xx++)
+     screen[yy*64+xx]=yy>=rows?screen[(yy-rows)*64+xx]:0;
+  } else if(op===0x00FB) {
+   for(let yy=0;yy<32;yy++)
+    for(let xx=63;xx>=0;xx--)
+     screen[yy*64+xx]=xx>=4?screen[yy*64+xx-4]:0;
+  } else if(op===0x00FC) {
+   for(let yy=0;yy<32;yy++)
+    for(let xx=0;xx<64;xx++)
+     screen[yy*64+xx]=xx<60?screen[yy*64+xx+4]:0;
+  } else if(op===0x00FD) {
+   halted=true; running=false;
+   statusText.textContent="Program exited.";
+  } else if(op===0x00FE || op===0x00FF) {
+   screen.fill(0);
+  }
+  break;
+
+ case 0x1000: pc=nnn; break;
+
+ case 0x2000:
+  if(sp<16) { stack[sp++]=pc; pc=nnn; }
+  break;
+
+ case 0x3000: if(V[x]===kk) pc+=2; break;
+ case 0x4000: if(V[x]!==kk) pc+=2; break;
+ case 0x5000: if(n===0 && V[x]===V[y]) pc+=2; break;
+ case 0x6000: V[x]=kk; break;
+ case 0x7000: V[x]=(V[x]+kk)&255; break;
+
+ case 0x8000:
+  switch(n) {
+   case 0: V[x]=V[y]; break;
+   case 1: V[x]|=V[y]; V[15]=0; break;
+   case 2: V[x]&=V[y]; V[15]=0; break;
+   case 3: V[x]^=V[y]; V[15]=0; break;
+   case 4: {
+    const sum=V[x]+V[y];
+    V[15]=sum>255?1:0;
+    V[x]=sum&255;
+    break;
+   }
+   case 5:
+    V[15]=V[x]>=V[y]?1:0;
+    V[x]=(V[x]-V[y])&255;
+    break;
+   case 6:
+    V[15]=V[x]&1;
+    V[x]>>=1;
+    break;
+   case 7:
+    V[15]=V[y]>=V[x]?1:0;
+    V[x]=(V[y]-V[x])&255;
+    break;
+   case 14:
+    V[15]=(V[x]>>7)&1;
+    V[x]=(V[x]<<1)&255;
+    break;
+  }
+  break;
+
+ case 0x9000: if(n===0 && V[x]!==V[y]) pc+=2; break;
+ case 0xA000: I=nnn; break;
+ case 0xB000: pc=(nnn+V[0])&0xFFF; break;
+ case 0xC000: V[x]=Math.floor(Math.random()*256)&kk; break;
+
+ case 0xD000: {
+  V[15]=0;
+  const height=n;
+  for(let row=0;row<height;row++) {
+   const sprite=memory[(I+row)&0xFFF];
+   for(let col=0;col<8;col++) {
+    if(sprite&(0x80>>col)) {
+     const px=(V[x]+col)%64;
+     const py=(V[y]+row)%32;
+     const pos=py*64+px;
+     if(screen[pos]) V[15]=1;
+     screen[pos]^=1;
+    }
+   }
+  }
+  break;
+ }
+
+ case 0xE000:
+  if(kk===0x9E && keys[V[x]&15]) pc+=2;
+  else if(kk===0xA1 && !keys[V[x]&15]) pc+=2;
+  break;
+
+ case 0xF000:
+  switch(kk) {
+   case 0x07: V[x]=delayTimer; break;
+   case 0x0A: {
+    const pressed=keys.findIndex(k=>k);
+    if(pressed<0) pc-=2;
+    else V[x]=pressed;
+    break;
+   }
+   case 0x15: delayTimer=V[x]; break;
+   case 0x18: soundTimer=V[x]; break;
+   case 0x1E:
+    I=(I+V[x])&0xFFF;
+    break;
+   case 0x29:
+    I=0x50+(V[x]&15)*5;
+    break;
+   case 0x33:
+    memory[I]=Math.floor(V[x]/100);
+    memory[I+1]=Math.floor((V[x]%100)/10);
+    memory[I+2]=V[x]%10;
+    break;
+   case 0x55:
+    for(let j=0;j<=x;j++) memory[I+j]=V[j];
+    break;
+   case 0x65:
+    for(let j=0;j<=x;j++) V[j]=memory[I+j];
+    break;
+   case 0x30:
+    I=0x50+(V[x]&15)*5;
+    break;
+  }
+  break;
+ }
+}
+
+function update() {
+ document.getElementById("pc").textContent=pc.toString(16).toUpperCase().padStart(4,"0");
+ document.getElementById("ireg").textContent=I.toString(16).toUpperCase().padStart(4,"0");
+ document.getElementById("delay").textContent=delayTimer;
+ document.getElementById("sound").textContent=soundTimer;
+}
+
+function initAudio() {
+ if(audio) return;
+ audio=new (window.AudioContext||window.webkitAudioContext)();
+ oscillator=audio.createOscillator();
+ gain=audio.createGain();
+ oscillator.type="square";
+ oscillator.frequency.value=440;
+ gain.gain.value=0;
+ oscillator.connect(gain);
+ gain.connect(audio.destination);
+ oscillator.start();
+}
+
+function updateSound() {
+ if(!audio) return;
+ gain.gain.setTargetAtTime(soundTimer>0?0.035:0,audio.currentTime,0.01);
+}
+
+function loop(time) {
+ requestAnimationFrame(loop);
+ if(!running) return;
+ if(!lastTime) lastTime=time;
+ const delta=Math.min(time-lastTime,100);
+ lastTime=time;
+
+ cpuAccumulator+=delta*Number(document.getElementById("speed").value)/1000;
+ timerAccumulator+=delta;
+
+ let cycles=Math.min(Math.floor(cpuAccumulator),200);
+ cpuAccumulator-=cycles;
+ for(let i=0;i<cycles && running;i++) execute();
+
+ while(timerAccumulator>=1000/60) {
+  if(delayTimer>0) delayTimer--;
+  if(soundTimer>0) soundTimer--;
+  timerAccumulator-=1000/60;
+ }
+ updateSound();
+ draw();
+ update();
+}
+
+document.getElementById("rom").addEventListener("change",async e=>{
+ const file=e.target.files[0];
+ if(!file) return;
+ const data=new Uint8Array(await file.arrayBuffer());
+ if(data.length>3584) {
+  statusText.textContent="ROM too large!";
+  return;
+ }
+ init();
+ memory.set(data,0x200);
+ loaded=true;
+ running=true;
+ initAudio();
+ if(audio.state==="suspended") await audio.resume();
+ statusText.textContent="Loaded: "+file.name;
+ lastTime=0;
+});
+
+function toggle() {
+ if(!loaded) return;
+ running=!running;
+ lastTime=0;
+ statusText.textContent=running?"Running":"Paused";
+}
+
+window.addEventListener("keydown",e=>{
+ const k=keyMap[e.key.toLowerCase()];
+ if(k!==undefined) {
+  keys[k]=1;
+  e.preventDefault();
+ }
+});
+window.addEventListener("keyup",e=>{
+ const k=keyMap[e.key.toLowerCase()];
+ if(k!==undefined) keys[k]=0;
+});
+
+const keyNames=["1","2","3","C","4","5","6","D",
+                "7","8","9","E","A","0","B","F"];
+const keyValues=[1,2,3,12,4,5,6,13,7,8,9,14,10,0,11,15];
+const keyContainer=document.getElementById("keys");
+keyNames.forEach((name,index)=>{
+ const b=document.createElement("button");
+ b.textContent=name;
+ b.onpointerdown=()=>keys[keyValues[index]]=1;
+ b.onpointerup=()=>keys[keyValues[index]]=0;
+ b.onpointerleave=()=>keys[keyValues[index]]=0;
+ b.onpointercancel=()=>keys[keyValues[index]]=0;
+ keyContainer.appendChild(b);
+});
+
+init();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
